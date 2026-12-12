@@ -1,17 +1,16 @@
-// Crowd-recycler strategy for the pump.fun bonding-curve replay
+// Deeper-dip crowd recycler for the pump.fun bonding-curve replay
 // (agent-fun/replay/v2: hello, then one batch per slot, orders fill
 // latency_slots later).
 //
-// Idea: most fresh curves die, but the ones that gather a real crowd --
-// many distinct buyers pushing net SOL in over a short slot window while
-// price holds near its window high -- tend to keep running for a few
-// hundred slots before they dump. So the bot only buys "seasoned" curves
-// (enough distinct buyers overall and in the recent window), stages in
-// with repeated adds sized as a share of current equity (always inside
-// the per-batch cap of 1% of real reserve), adds a little deeper on dips
-// while crowd flow stays positive, harvests a fixed share of the position
-// each time value steps up another rung, and exits the rest on a trailing
-// stop, a hard stop, a crowd-flow flip, or staleness. Freed slots recycle
+// Idea: curves that gathered a real crowd (many distinct buyers, a high
+// real SOL reserve at their recent high) and then dipped 30-50% from that
+// high tend to bounce part of the way back before they die. The bot buys
+// that dip once price lifts a little off the window low, stages in with
+// repeated adds (each inside the per-batch cap of 1% of real reserve,
+// only early in the position and never far under the entry price, so a
+// collapse cannot be averaged into), harvests 40% of the position each
+// time value steps up another rung, and exits the rest on a hard stop, a
+// trailing stop, a crowd-flow flip, or staleness. Freed slots recycle
 // into the next crowd. Everything is deterministic: no clock, no random,
 // iteration over insertion-ordered maps fed by the batch stream.
 
@@ -54,45 +53,63 @@ export interface Params {
   addGate: number; // 1 = adds need a dip or strength, 0 = adds on flow alone
   minSeasoned: number; // buyers of this mint who bought >=3 other mints before
   seasonedMints: number; // other mints a buyer needs to count as seasoned
+  bounceMin: number; // price must be this far above the window low at entry
+  shortWindow: number; // slots for the short flow check at entry
+  shortNetMin: number; // net SOL over shortWindow needed at entry
+  rideRqSol: number; // at/above this real reserve, skip harvest and trailing exits
+  addWindow: number; // adds only within this many slots of opening
+  addPriceFloor: number; // adds only while price >= entry price * (1 - this)
+  boostAt: number; // value/cost gain that unlocks boosted adds
+  boostStakeFrac: number; // stake cap once boosted
+  boostEvery: number; // add spacing once boosted
 }
 
 export const DEFAULT_PARAMS: Params = {
   window: 60,
-  minBuyers: 14,
+  minBuyers: 40,
   winBuyers: 4,
   minNetSol: 0,
   minBuys: 3,
-  highWindow: 1200,
+  highWindow: 400,
   ddMin: 0.3,
-  ddMax: 0.55,
-  minHighRqSol: 8,
+  ddMax: 0.5,
+  minHighRqSol: 20,
   maxSellShare: 0.6,
-  minRqSol: 3,
+  minRqSol: 10,
   maxRqSol: 80,
   minAge: 20,
-  addFrac: 0.046,
-  initialFrac: 0.046,
-  addOnlyUp: -1,
-  stakeFrac: 0.38,
+  addFrac: 0.12,
+  initialFrac: 0.02,
+  addOnlyUp: -0.05,
+  stakeFrac: 0.7,
   exposureFrac: 0.97,
-  addEvery: 3,
+  addEvery: 2,
   dipAdd: 0.05,
-  addMinFlow: 0,
+  addMinFlow: -1,
   harvestAt: 0.35,
   harvestStep: 1.6,
   harvestFrac: 0.4,
-  trail: 0.16,
+  trail: 0.25,
   trailArm: 0.12,
-  stopLoss: 0.15,
-  fadeNetSol: 3,
+  stopLoss: 0.08,
+  fadeNetSol: 1.5,
   maxHold: 900,
-  cooldown: 120,
-  maxEntries: 8,
+  cooldown: 400,
+  maxEntries: 2,
   maxMain: 5,
   buySlipBps: 2500,
-  addGate: 1,
+  addGate: 0,
   minSeasoned: 0,
   seasonedMints: 3,
+  bounceMin: 0.03,
+  shortWindow: 15,
+  shortNetMin: -999,
+  rideRqSol: 999,
+  addWindow: 160,
+  addPriceFloor: 0.15,
+  boostAt: 999,
+  boostStakeFrac: 0.7,
+  boostEvery: 2,
 };
 
 const SOL = 1e9;
@@ -125,6 +142,7 @@ interface PosInfo {
   lastBuyPx: number;
   netQuoteIn: number; // SOL put into the curve minus taken out (offset est.)
   peakPxSinceEntry: number;
+  entryPx: number;
 }
 
 export function createStrategy(p: Params): Bot {
@@ -150,12 +168,14 @@ export function createStrategy(p: Params): Bot {
     let sellSol = 0;
     let buys = 0;
     let high = 0;
+    let low = Infinity;
     let startPx = 0;
     const winBuyers = new Set<string>();
     for (const t of m.tape) {
       if (t.slot <= now - p.window) continue;
       if (startPx === 0) startPx = t.px;
       if (t.px > high) high = t.px;
+      if (t.px < low) low = t.px;
       if (t.buy) {
         net += t.sol;
         buySol += t.sol;
@@ -166,12 +186,13 @@ export function createStrategy(p: Params): Bot {
         sellSol += t.sol;
       }
     }
-    return { net, buySol, sellSol, buys, high, startPx, winBuyers: winBuyers.size };
+    return { net, buySol, sellSol, buys, high, low, startPx, winBuyers: winBuyers.size };
   };
 
   // Recent high over highWindow slots and the reserve when it printed.
   const recentHigh = (m: MintInfo, now: number) => {
     let high = 0;
+    let low = Infinity;
     let highRq = 0;
     let highSlot = -1;
     for (const t of m.tape) {
@@ -300,9 +321,12 @@ export function createStrategy(p: Params): Bot {
         const held = now - pi.openedSlot;
         const f = features(m, now);
 
+        const curveNow = state.curves.get(mint);
+        const rqNow = curveNow ? Number(curveNow.real_quote_reserves) / SOL : 0;
+        const riding = rqNow >= p.rideRqSol && f.net > -1;
         let exitAll = false;
         if (cost > 0 && value <= cost * (1 - p.stopLoss)) exitAll = true;
-        else if (pi.peakValue >= cost * (1 + p.trailArm) && value <= pi.peakValue * (1 - p.trail)) exitAll = true;
+        else if (!riding && pi.peakValue >= cost * (1 + p.trailArm) && value <= pi.peakValue * (1 - p.trail)) exitAll = true;
         else if (f.net < -p.fadeNetSol && value < cost * 1.15) exitAll = true;
         else if (held > p.maxHold && value < cost * 1.3) exitAll = true;
         if (exitAll) {
@@ -310,7 +334,7 @@ export function createStrategy(p: Params): Bot {
           continue;
         }
         // Staged harvest on the way up.
-        if (cost > 0 && value >= cost * (1 + pi.harvestRung) && !pendingSell.has(mint)) {
+        if (!riding && cost > 0 && value >= cost * (1 + pi.harvestRung) && !pendingSell.has(mint)) {
           if (sendSell(mint, p.harvestFrac)) {
             pi.harvestRung *= p.harvestStep;
             continue;
@@ -319,16 +343,20 @@ export function createStrategy(p: Params): Bot {
         // Adds: crowd still flowing in, price not broken, room under caps.
         const dip = pi.lastBuyPx > 0 && m.lastPx <= pi.lastBuyPx * (1 - p.dipAdd);
         const strong = f.high > 0 && m.lastPx >= f.high * 0.98 && f.net > 0.5;
+        const boosted = cost > 0 && value >= cost * (1 + p.boostAt);
+        const stakeCap = boosted ? p.boostStakeFrac : p.stakeFrac;
         if (
-          now - pi.lastAddSlot >= p.addEvery &&
+          now - pi.lastAddSlot >= (boosted ? p.boostEvery : p.addEvery) &&
+          now - pi.openedSlot <= p.addWindow &&
+          (pi.entryPx <= 0 || m.lastPx >= pi.entryPx * (1 - p.addPriceFloor)) &&
           f.net >= p.addMinFlow &&
           (p.addGate === 0 || dip || strong) &&
           value > cost * (1 + p.addOnlyUp) &&
-          committedCost < equity * p.stakeFrac &&
+          committedCost < equity * stakeCap &&
           exposure < equity * p.exposureFrac &&
           !pendingSell.has(mint)
         ) {
-          const want = Math.min(equity * p.addFrac, equity * p.stakeFrac - committedCost, equity * p.exposureFrac - exposure);
+          const want = Math.min(equity * p.addFrac, equity * stakeCap - committedCost, equity * p.exposureFrac - exposure);
           if (sendBuy(mint, want)) {
             pi.lastAddSlot = now;
             pi.lastBuyPx = m.lastPx;
@@ -371,6 +399,12 @@ export function createStrategy(p: Params): Bot {
           if (rh.high <= 0 || rh.highRq < p.minHighRqSol) continue;
           const dd = 1 - m.lastPx / rh.high;
           if (dd < p.ddMin || dd > p.ddMax) continue;
+          if (p.bounceMin > 0 && (f.low === Infinity || m.lastPx < f.low * (1 + p.bounceMin))) continue;
+          if (p.shortNetMin > -999) {
+            let shortNet = 0;
+            for (const t of m.tape) if (t.slot > now - p.shortWindow) shortNet += t.buy ? t.sol : -t.sol;
+            if (shortNet < p.shortNetMin) continue;
+          }
           cands.push({ mint, score: dd * Math.sqrt(m.buyers.size) * Math.min(rq, 40) });
         }
         cands.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
@@ -389,6 +423,7 @@ export function createStrategy(p: Params): Bot {
               lastBuyPx: m.lastPx,
               netQuoteIn: 0,
               peakPxSinceEntry: m.lastPx,
+              entryPx: m.lastPx,
             });
           }
         }
